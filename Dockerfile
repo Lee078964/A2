@@ -1,8 +1,7 @@
-FROM node:18-alpine
-RUN apk add --no-cache ffmpeg
+FROM node:20-alpine
 WORKDIR /app
 COPY package*.json ./
-RUN npm ci --omit=dev || npm install --production
+RUN npm ci --omit=dev
 COPY . .
 EXPOSE 3000
 CMD ["node", "index.js"]
