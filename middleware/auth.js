@@ -1,28 +1,28 @@
-// middleware/auth.js
-const { CognitoJwtVerifier } = require("aws-jwt-verify");
-
-// Load from SSM at boot (see config loader below) or env fallback:
-const COGNITO_USER_POOL_ID = process.env.COGNITO_USER_POOL_ID;
-const COGNITO_CLIENT_ID = process.env.COGNITO_CLIENT_ID;
+import { CognitoJwtVerifier } from 'aws-jwt-verify';
+import { cfg } from '../config.js';
 
 const verifier = CognitoJwtVerifier.create({
-  userPoolId: COGNITO_USER_POOL_ID,
-  tokenUse: "id",         // we’ll use the IdToken in login response
-  clientId: COGNITO_CLIENT_ID
+  userPoolId: cfg.userPoolId,
+  tokenUse: 'id',              // verify the IdToken
+  clientId: cfg.clientId
 });
 
-const authenticateToken = async (req, res, next) => {
-  const authHeader = req.headers["authorization"];
-  const idToken = authHeader && authHeader.startsWith("Bearer ") ? authHeader.slice(7) : null;
-  if (!idToken) return res.sendStatus(401);
+export async function requireAuth(req, res, next) {
   try {
-    const payload = await verifier.verify(idToken);
-    // Attach user to request
-    req.user = { username: payload["cognito:username"], email: payload.email, sub: payload.sub };
-    next();
-  } catch (e) {
-    return res.sendStatus(401);
-  }
-};
+    const auth = req.headers.authorization || '';
+    const token = auth.startsWith('Bearer ') ? auth.slice(7) : null;
+    if (!token) return res.status(401).json({ error: 'Missing Bearer token' });
 
-module.exports = { authenticateToken };
+    const payload = await verifier.verify(token);
+    // Attach selected claims for later use
+    req.user = {
+      sub: payload.sub,
+      email: payload.email || payload['cognito:username'],
+      username: payload['cognito:username'] || payload.email
+    };
+    next();
+  } catch (err) {
+    console.error('JWT verify failed:', err);
+    res.status(401).json({ error: 'Invalid or expired token' });
+  }
+}

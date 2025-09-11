@@ -1,64 +1,104 @@
-// routes/auth.js
-const express = require("express");
-const { CognitoIdentityProviderClient, SignUpCommand, ConfirmSignUpCommand, InitiateAuthCommand } = require("@aws-sdk/client-cognito-identity-provider");
-const { loadConfig } = require("../config/cloudConfig");
+import express from 'express';
+import crypto from 'crypto';
+import { cfg } from '../config.js';
+import {
+  CognitoIdentityProviderClient,
+  SignUpCommand,
+  ConfirmSignUpCommand,
+  InitiateAuthCommand
+} from '@aws-sdk/client-cognito-identity-provider';
 
 const router = express.Router();
-const region = process.env.AWS_REGION || "ap-southeast-2";
-const cognito = new CognitoIdentityProviderClient({ region });
-const userPoolId = process.env.COGNITO_USER_POOL_ID;
-const clientId = process.env.COGNITO_CLIENT_ID;
+const client = new CognitoIdentityProviderClient({ region: cfg.region });
 
-// POST /auth/signup
-router.post("/signup", async (req, res) => {
-  const { username, password, email } = req.body || {};
-  if (!username || !password || !email) return res.status(400).json({ error: "username, password, email required" });
+function secretHash(usernameOrEmail) {
+  // HMAC-SHA256 of username + clientId using clientSecret, base64
+  const hmac = crypto.createHmac('sha256', cfg.clientSecret);
+  hmac.update(usernameOrEmail + cfg.clientId);
+  return hmac.digest('base64');
+}
+
+/**
+ * POST /auth/signup
+ * { username, password, email }
+ */
+router.post('/signup', async (req, res, next) => {
   try {
-    await cognito.send(new SignUpCommand({
-      ClientId: clientId,
+    const { username, password, email } = req.body || {};
+    if (!username || !password || !email) {
+      return res.status(400).json({ error: 'username, password, email required' });
+    }
+
+    const cmd = new SignUpCommand({
+      ClientId: cfg.clientId,
+      SecretHash: secretHash(username),
       Username: username,
       Password: password,
-      UserAttributes: [{ Name: "email", Value: email }]
-    }));
-    res.json({ message: "Sign-up successful. Please check email to confirm." });
-  } catch (e) {
-    res.status(400).json({ error: e.message });
+      UserAttributes: [
+        { Name: 'email', Value: email }
+      ]
+    });
+
+    const out = await client.send(cmd);
+    res.json({ userConfirmed: out.UserConfirmed ?? false, codeDelivery: out.CodeDeliveryDetails });
+  } catch (err) {
+    next(err);
   }
 });
 
-// POST /auth/confirm
-router.post("/confirm", async (req, res) => {
-  const { username, code } = req.body || {};
-  if (!username || !code) return res.status(400).json({ error: "username and code required" });
+/**
+ * POST /auth/confirm
+ * { username, code }
+ */
+router.post('/confirm', async (req, res, next) => {
   try {
-    await cognito.send(new ConfirmSignUpCommand({ ClientId: clientId, Username: username, ConfirmationCode: code }));
-    res.json({ message: "Confirmation successful" });
-  } catch (e) {
-    res.status(400).json({ error: e.message });
+    const { username, code } = req.body || {};
+    if (!username || !code) return res.status(400).json({ error: 'username and code required' });
+
+    const cmd = new ConfirmSignUpCommand({
+      ClientId: cfg.clientId,
+      SecretHash: secretHash(username),
+      Username: username,
+      ConfirmationCode: code
+    });
+
+    await client.send(cmd);
+    res.json({ ok: true });
+  } catch (err) {
+    next(err);
   }
 });
 
-// POST /auth/login  -> returns IdToken (JWT)
-router.post("/login", async (req, res) => {
-  const { username, password } = req.body || {};
-  if (!username || !password) return res.status(400).json({ error: "username and password required" });
+/**
+ * POST /auth/login
+ * { username, password }
+ * Returns IdToken to be used as Bearer token
+ */
+router.post('/login', async (req, res, next) => {
   try {
-    const { COGNITO_CLIENT_SECRET } = await loadConfig();
-    const authParams = { USERNAME: username, PASSWORD: password };
-    if (COGNITO_CLIENT_SECRET) {
-      // If your app client is configured with a secret
-      authParams.SECRET_HASH = ""; // optional: you can compute secret hash if required
-    }
-    const out = await cognito.send(new InitiateAuthCommand({
-      AuthFlow: "USER_PASSWORD_AUTH",
-      ClientId: clientId,
-      AuthParameters: authParams
-    }));
-    // Return IdToken for Authorization: Bearer <token>
-    res.json({ message: "Login successful", idToken: out.AuthenticationResult.IdToken });
-  } catch (e) {
-    res.status(401).json({ error: e.message });
+    const { username, password } = req.body || {};
+    if (!username || !password) return res.status(400).json({ error: 'username and password required' });
+
+    const cmd = new InitiateAuthCommand({
+      ClientId: cfg.clientId,
+      AuthFlow: 'USER_PASSWORD_AUTH',
+      AuthParameters: {
+        USERNAME: username,
+        PASSWORD: password,
+        SECRET_HASH: secretHash(username)
+      }
+    });
+
+    const out = await client.send(cmd);
+    const idToken = out.AuthenticationResult?.IdToken;
+    const accessToken = out.AuthenticationResult?.AccessToken;
+    const refreshToken = out.AuthenticationResult?.RefreshToken;
+
+    if (!idToken) return res.status(401).json({ error: 'Login failed' });
+    res.json({ idToken, accessToken, refreshToken });
+  } catch (err) {
+    next(err);
   }
 });
 
-module.exports = router;
+export default router;

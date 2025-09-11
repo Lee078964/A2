@@ -1,120 +1,138 @@
-// routes/videos.js
-const express = require("express");
-const path = require("path");
-const { execFile } = require("child_process");
-const { S3Client, PutObjectCommand, GetObjectCommand } = require("@aws-sdk/client-s3");
-const { getSignedUrl } = require("@aws-sdk/s3-request-presigner");
-const { saveNewVideo, getUsersVideos, getVideoForUser, markTranscoded } = require("../db");
-const { loadConfig } = require("../config/cloudConfig");
-const fs = require("fs").promises;
+import express from 'express';
+import { v4 as uuid } from 'uuid';
+import { requireAuth } from '../middleware/auth.js';
+import { cfg } from '../config.js';
 
-const theMediaRouter = express.Router();
-const region = process.env.AWS_REGION || "ap-southeast-2";
-const s3 = new S3Client({ region });
+import { S3Client, DeleteObjectCommand } from '@aws-sdk/client-s3';
+import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
+import { PutObjectCommand, GetObjectCommand } from '@aws-sdk/client-s3';
 
-// 1) Ask server for a pre-signed URL to upload a new video
-theMediaRouter.post("/upload", async (req, res) => {
+import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
+import { DynamoDBDocumentClient, PutCommand, QueryCommand, GetCommand, DeleteCommand } from '@aws-sdk/lib-dynamodb';
+
+const router = express.Router();
+
+const s3 = new S3Client({ region: cfg.region });
+const ddb = new DynamoDBClient({ region: cfg.region });
+const doc = DynamoDBDocumentClient.from(ddb);
+
+// Helpers
+function ddbPk(email) { return email; } // required by CAB432: partition key named 'qut-username'
+function ddbSk(videoId) { return `video#${videoId}`; }
+
+/**
+ * POST /videos
+ * Body: { filename, contentType }
+ * Returns: { videoId, putUrl, getUrl (hint) }
+ */
+router.post('/', requireAuth, async (req, res, next) => {
   try {
-    const { S3_BUCKET_VIDEOS } = await loadConfig();
-    const uniqueFiledId = Date.now().toString();
-    const originalName = req.body?.originalName || `video_${uniqueFiledId}.mp4`;
-    const storedKey = `raw/${req.user.username}/${uniqueFiledId}_${originalName}`;
+    const { filename, contentType } = req.body || {};
+    if (!filename || !contentType) {
+      return res.status(400).json({ error: 'filename and contentType required' });
+    }
 
-    const putUrl = await getSignedUrl(s3, new PutObjectCommand({
-      Bucket: S3_BUCKET_VIDEOS,
-      Key: storedKey,
-      ContentType: req.body?.contentType || "application/octet-stream"
-    }), { expiresIn: 900 });
+    const videoId = uuid();
+    const key = `${req.user.username}/${videoId}/${filename}`;
 
-    const videosMetadata = {
-      id: uniqueFiledId,
-      s3Key: storedKey,
-      originalName,
-      ownerUsername: req.user.username,
-      uploadDate: new Date().toISOString(),
-      status: "awaiting-upload", // client will upload after receiving this URL
-      transcoded: false,
-      formats: []
-    };
-
-    await saveNewVideo(videosMetadata);
-    res.json({ message: "Pre-signed URL generated", uploadUrl: putUrl, video: videosMetadata });
-  } catch (err) {
-    console.error("Upload URL error:", err);
-    res.status(500).json({ error: "Failed to generate upload URL." });
-  }
-});
-
-// 2) List videos
-theMediaRouter.get("/list", async (req, res) => {
-  try {
-    const allUserVideos = await getUsersVideos(req.user.username);
-    res.json({ videos: allUserVideos });
-  } catch (error) {
-    console.error("List error:", error);
-    res.status(500).json({ error: "Could not retrieve your video list." });
-  }
-});
-
-// 3) Download link via pre-signed GET
-theMediaRouter.get("/download/:videoId", async (req, res) => {
-  try {
-    const { S3_BUCKET_VIDEOS } = await loadConfig();
-    const videoData = await getVideoForUser(req.params.videoId, req.user.username);
-    if (!videoData) return res.status(404).json({ error: "Video not found" });
-
-    const key = videoData.transcoded && videoData.formats?.length
-      ? `transcoded/${req.user.username}/${videoData.formats.slice(-1)[0].file}`
-      : videoData.s3Key;
-
-    const getUrl = await getSignedUrl(s3, new GetObjectCommand({ Bucket: S3_BUCKET_VIDEOS, Key: key }), { expiresIn: 900 });
-    res.json({ downloadUrl: getUrl, suggestedName: videoData.originalName });
-  } catch (error) {
-    console.error("Download error:", error);
-    res.status(500).json({ error: "Failed to create download link." });
-  }
-});
-
-// 4) Transcode to 720p
-theMediaRouter.post("/transcode/:videoId", async (req, res) => {
-  try {
-    const { S3_BUCKET_VIDEOS } = await loadConfig();
-    const videoData = await getVideoForUser(req.params.videoId, req.user.username);
-    if (!videoData) return res.status(404).json({ error: "Video not found" });
-
-    const inputTmp = path.join("/tmp", `${videoData.id}_input`);
-    const outputTmp = path.join("/tmp", `${videoData.id}_720p.mp4`);
-    const outputKey = `transcoded/${req.user.username}/${videoData.id}_720p.mp4`;
-
-    // Download original from S3 to /tmp
-    const getUrl = await getSignedUrl(s3, new GetObjectCommand({ Bucket: S3_BUCKET_VIDEOS, Key: videoData.s3Key }), { expiresIn: 300 });
-    const fetched = await fetch(getUrl);
-    const arrayBuf = await fetched.arrayBuffer();
-    await fs.writeFile(inputTmp, Buffer.from(arrayBuf));
-
-    // Run ffmpeg
-    await new Promise((resolve, reject) => {
-      execFile("ffmpeg", ["-y", "-i", inputTmp, "-vf", "scale=-2:720", "-c:v", "libx264", "-preset", "slow", "-crf", "23", outputTmp],
-        (err) => err ? reject(err) : resolve());
-    });
-
-    // Upload transcoded to S3
-    const outBuf = await fs.readFile(outputTmp);
-    await s3.send(new PutObjectCommand({
-      Bucket: S3_BUCKET_VIDEOS,
-      Key: outputKey,
-      Body: outBuf,
-      ContentType: "video/mp4"
+    // 1) Create metadata row in DynamoDB
+    await doc.send(new PutCommand({
+      TableName: cfg.ddbTable,
+      Item: {
+        'qut-username': ddbPk(req.user.email),
+        sortKey: ddbSk(videoId),
+        videoId,
+        key,
+        filename,
+        contentType,
+        createdAt: new Date().toISOString()
+      }
     }));
 
-    // Update metadata in DynamoDB
-    await markTranscoded(req.user.username, videoData.id, { name: "720p", file: `${videoData.id}_720p.mp4`, createdAt: new Date().toISOString() });
+    // 2) Pre-signed PUT for client upload
+    const putCmd = new PutObjectCommand({
+      Bucket: cfg.s3Bucket,
+      Key: key,
+      ContentType: contentType
+    });
+    const putUrl = await getSignedUrl(s3, putCmd, { expiresIn: 3600 });
 
-    res.json({ message: "Transcode completed successfully", format: "720p" });
-  } catch (error) {
-    console.error("Transcode error:", error);
-    res.status(500).json({ error: "Transcode failed." });
+    // Optional hint for fetching later
+    const getCmd = new GetObjectCommand({ Bucket: cfg.s3Bucket, Key: key });
+    const getUrl = await getSignedUrl(s3, getCmd, { expiresIn: 3600 });
+
+    res.json({ videoId, putUrl, getUrl });
+  } catch (err) {
+    next(err);
   }
 });
 
-module.exports = theMediaRouter;
+/**
+ * GET /videos
+ * Lists current user's videos
+ */
+router.get('/', requireAuth, async (req, res, next) => {
+  try {
+    const out = await doc.send(new QueryCommand({
+      TableName: cfg.ddbTable,
+      KeyConditionExpression: '#pk = :v',
+      ExpressionAttributeNames: { '#pk': 'qut-username' },
+      ExpressionAttributeValues: { ':v': ddbPk(req.user.email) }
+    }));
+
+    res.json({ items: out.Items ?? [] });
+  } catch (err) {
+    next(err);
+  }
+});
+
+/**
+ * GET /videos/:id/url
+ * Returns pre-signed GET URL for a video
+ */
+router.get('/:id/url', requireAuth, async (req, res, next) => {
+  try {
+    const id = req.params.id;
+    const itemRes = await doc.send(new GetCommand({
+      TableName: cfg.ddbTable,
+      Key: { 'qut-username': ddbPk(req.user.email), sortKey: ddbSk(id) }
+    }));
+    const item = itemRes.Item;
+    if (!item) return res.status(404).json({ error: 'Not found' });
+
+    const getCmd = new GetObjectCommand({ Bucket: cfg.s3Bucket, Key: item.key });
+    const url = await getSignedUrl(s3, getCmd, { expiresIn: 3600 });
+    res.json({ url });
+  } catch (err) {
+    next(err);
+  }
+});
+
+/**
+ * DELETE /videos/:id
+ * Deletes both metadata and S3 object
+ */
+router.delete('/:id', requireAuth, async (req, res, next) => {
+  try {
+    const id = req.params.id;
+
+    const itemRes = await doc.send(new GetCommand({
+      TableName: cfg.ddbTable,
+      Key: { 'qut-username': ddbPk(req.user.email), sortKey: ddbSk(id) }
+    }));
+    const item = itemRes.Item;
+    if (!item) return res.status(404).json({ error: 'Not found' });
+
+    await doc.send(new DeleteCommand({
+      TableName: cfg.ddbTable,
+      Key: { 'qut-username': ddbPk(req.user.email), sortKey: ddbSk(id) }
+    }));
+
+    await s3.send(new DeleteObjectCommand({ Bucket: cfg.s3Bucket, Key: item.key }));
+    res.json({ ok: true });
+  } catch (err) {
+    next(err);
+  }
+});
+
+export default router;
